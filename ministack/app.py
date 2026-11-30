@@ -3422,6 +3422,15 @@ async def _handle_lifespan(scope, receive, send):
                 )
             if PERSIST_STATE:
                 _load_persisted_state()
+            # After the instance records and their tags are loaded. A container
+            # that is already running does not emit a start event; GuestInit
+            # runs when one starts again, including docker restart.
+            try:
+                from ministack.services.ec2 import start_guest_init_watcher
+
+                start_guest_init_watcher()
+            except Exception as e:
+                logger.warning("EC2 GuestInit watcher failed to start: %s", e)
             # Start the Transfer Family SFTP listener after persistence is
             # loaded (so any restored Transfer servers/users are visible to
             # the SSH auth callback). When the user opts out via
@@ -3513,6 +3522,12 @@ async def _handle_lifespan(scope, receive, send):
             asyncio.create_task(_run_ready_scripts())
         elif message["type"] == "lifespan.shutdown":
             logger.info("MiniStack shutting down...")
+            try:
+                from ministack.services.ec2 import stop_guest_init_watcher
+
+                stop_guest_init_watcher()
+            except Exception as e:
+                logger.debug("EC2 GuestInit watcher shutdown: %s", e)
             if PERSIST_STATE:
                 save_all(_build_persistence_save_dict())
             try:
