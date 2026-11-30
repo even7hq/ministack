@@ -71,6 +71,7 @@ import random
 import re
 import string
 import tarfile
+import threading
 import time
 import uuid
 from urllib.parse import parse_qs
@@ -2610,6 +2611,161 @@ def _instance_tag_value(inst, key):
         if tag.get("Key") == key:
             return (tag.get("Value") or "").strip()
     return ""
+
+
+# An absolute path with no shell syntax. The value is argv[0], never a shell
+# command: a tag cannot become `sh -c`.
+_GUEST_INIT_TAG = "GuestInit"
+_GUEST_INIT_PATH = re.compile(r"^/(?:[A-Za-z0-9._-]+/){1,}[A-Za-z0-9._-]+$")
+_guest_init_seen = []
+_guest_init_lock = threading.Lock()
+_guest_init_stop = threading.Event()
+_guest_init_thread = None
+_guest_init_stream = None
+
+
+def _guest_init_path(inst):
+    """The GuestInit path, or "" when the tag is absent or not a plain file path."""
+    raw = _instance_tag_value(inst, _GUEST_INIT_TAG)
+    if not raw or ".." in raw.split("/"):
+        return ""
+    if _GUEST_INIT_PATH.fullmatch(raw) is None:
+        return ""
+    return raw
+
+
+def _event_attributes(event):
+    actor = event.get("Actor") if isinstance(event, dict) else None
+    attrs = actor.get("Attributes") if isinstance(actor, dict) else None
+    return attrs if isinstance(attrs, dict) else {}
+
+
+def _is_instance_start(event):
+    action = event.get("Action") or event.get("status")
+    if action != "start":
+        return False
+    attrs = _event_attributes(event)
+    if attrs.get("ministack") == "ec2":
+        return True
+    return str(attrs.get("name") or "").startswith("ministack-ec2-")
+
+
+def _guest_init_claim(key):
+    with _guest_init_lock:
+        if key in _guest_init_seen:
+            return False
+        _guest_init_seen.append(key)
+        if len(_guest_init_seen) > 256:
+            del _guest_init_seen[0]
+        return True
+
+
+def _guest_init_release(key):
+    with _guest_init_lock:
+        try:
+            _guest_init_seen.remove(key)
+        except ValueError:
+            pass
+
+
+def dispatch_guest_init(event, client=None):
+    """Run GuestInit inside the instance container for one Docker start event.
+
+    ``docker restart`` brings the same container back with its original command
+    (``sleep infinity`` for an image without an entrypoint). The tag is what
+    starts the guest's own services, once per start, without recreating it.
+    Returns True only when the exec was started.
+    """
+    if not isinstance(event, dict) or not _is_instance_start(event):
+        return False
+    attrs = _event_attributes(event)
+    instance_id = str(attrs.get("instance_id") or "")
+    if not instance_id:
+        return False
+    account = str(attrs.get("account_id") or get_account_id())
+    region = str(attrs.get("region") or get_region())
+    with request_scope(account, region):
+        inst = _instances.get(instance_id)
+        raw = _instance_tag_value(inst, _GUEST_INIT_TAG) if isinstance(inst, dict) else ""
+        path = _guest_init_path(inst) if isinstance(inst, dict) else ""
+    if raw and not path:
+        logger.warning("EC2: GuestInit path refused for instance %s", instance_id)
+        return False
+    if not path:
+        return False
+    container_id = str(event.get("id") or (event.get("Actor") or {}).get("ID") or "")
+    if not container_id:
+        return False
+    when = event.get("timeNano", event.get("time"))
+    key = (container_id, when)
+    if not _guest_init_claim(key):
+        return False
+    client = client or _get_docker()
+    if client is None:
+        _guest_init_release(key)
+        return False
+    try:
+        container = client.containers.get(container_id)
+        container.exec_run([path], detach=True)
+    except Exception as exc:
+        logger.warning("EC2: GuestInit %s for instance %s failed: %s", path, instance_id, exc)
+        return False
+    logger.info(
+        "EC2: GuestInit %s for instance %s container %s",
+        path, instance_id, container_id[:12],
+    )
+    return True
+
+
+def _guest_init_loop():
+    global _guest_init_stream
+    while not _guest_init_stop.is_set():
+        client = _get_docker()
+        if client is None:
+            _guest_init_stop.wait(5)
+            continue
+        try:
+            stream = client.events(
+                decode=True, filters={"type": "container", "event": "start"})
+            _guest_init_stream = stream
+            for event in stream:
+                if _guest_init_stop.is_set():
+                    break
+                try:
+                    dispatch_guest_init(event, client)
+                except Exception as exc:
+                    logger.warning("EC2: GuestInit event failed: %s", exc)
+        except Exception as exc:
+            if not _guest_init_stop.is_set():
+                logger.warning("EC2: GuestInit watch failed: %s", exc)
+                _guest_init_stop.wait(2)
+        finally:
+            _guest_init_stream = None
+
+
+def start_guest_init_watcher():
+    """Watch Docker start events for the life of this process. Idempotent."""
+    global _guest_init_thread
+    with _guest_init_lock:
+        if _guest_init_thread is not None and _guest_init_thread.is_alive():
+            return
+        _guest_init_stop.clear()
+        _guest_init_thread = threading.Thread(
+            target=_guest_init_loop, name="ministack-guest-init", daemon=True)
+        _guest_init_thread.start()
+    logger.info("EC2: watching container starts for GuestInit")
+
+
+def stop_guest_init_watcher():
+    """Unblock the Docker event stream so process shutdown can finish."""
+    global _guest_init_stream
+    _guest_init_stop.set()
+    stream = _guest_init_stream
+    if stream is not None:
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 
 def _guest_state_dir_name(inst):
